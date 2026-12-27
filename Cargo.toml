@@ -1,0 +1,24 @@
+[package]
+name = "gphotos-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Upload a folder of photos to Google Photos, grouped by time into albums"
+
+[[bin]]
+name = "gphotos-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+kamadak-exif = "0.5"
+dirs = "5"
+anyhow = "1"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
