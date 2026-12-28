@@ -1,4 +1,5 @@
 mod auth;
+mod ledger;
 mod photos;
 mod scan;
 
@@ -44,6 +45,12 @@ enum Command {
         /// Show what would be done without uploading anything.
         #[arg(long)]
         dry_run: bool,
+
+        /// Ignore the record of previous uploads and send every file again.
+        /// (By default an interrupted run resumes, skipping files already
+        /// uploaded.)
+        #[arg(long)]
+        no_resume: bool,
     },
 }
 
@@ -90,7 +97,8 @@ fn run() -> Result<()> {
             album_prefix,
             recursive,
             dry_run,
-        } => upload(folder, by, album_prefix, recursive, dry_run)?,
+            no_resume,
+        } => upload(folder, by, album_prefix, recursive, dry_run, no_resume)?,
     }
     Ok(())
 }
@@ -101,6 +109,7 @@ fn upload(
     album_prefix: String,
     recursive: bool,
     dry_run: bool,
+    no_resume: bool,
 ) -> Result<()> {
     if !folder.is_dir() {
         anyhow::bail!("{} is not a directory", folder.display());
@@ -126,21 +135,50 @@ fn upload(
         groups.entry(title).or_default().push(p);
     }
 
+    let total: usize = groups.values().map(Vec::len).sum();
     println!(
         "Found {} picture(s) in {} album group(s).",
-        groups.values().map(Vec::len).sum::<usize>(),
+        total,
         groups.len()
     );
 
+    // The record of what previous runs already uploaded. Unless the caller
+    // asked to re-upload everything, files already in it are skipped — this is
+    // what lets an interrupted run resume.
+    let mut log = ledger::Ledger::load();
+    let already =
+        |log: &ledger::Ledger, p: &scan::Photo| !no_resume && log.contains(&p.path);
+
     if dry_run {
+        let mut to_do = 0usize;
+        let mut skip = 0usize;
         for (title, items) in &groups {
             println!("\n[{}] ({} photos)", title, items.len());
             for p in items {
-                println!("    {}", p.path.display());
+                if already(&log, p) {
+                    println!("    [already uploaded] {}", p.path.display());
+                    skip += 1;
+                } else {
+                    println!("    {}", p.path.display());
+                    to_do += 1;
+                }
             }
         }
         println!("\nDry run — nothing was uploaded.");
+        println!("{to_do} would be uploaded, {skip} already uploaded (skipped).");
         return Ok(());
+    }
+
+    let skipped_total = groups
+        .values()
+        .flatten()
+        .filter(|p| already(&log, p))
+        .count();
+    if skipped_total > 0 {
+        println!(
+            "Resuming: {skipped_total} of {total} already uploaded, {} to go.",
+            total - skipped_total
+        );
     }
 
     let session = auth::Session::load().context(
@@ -152,38 +190,67 @@ fn upload(
     let mut failed = 0usize;
 
     for (title, items) in &groups {
-        println!("\nAlbum \"{}\" ({} photos)", title, items.len());
+        // Skip files we've already uploaded in an earlier run.
+        let pending: Vec<&scan::Photo> = items.iter().filter(|p| !already(&log, p)).collect();
+        if pending.is_empty() {
+            continue;
+        }
+        println!(
+            "\nAlbum \"{}\" ({} to upload, {} already done)",
+            title,
+            pending.len(),
+            items.len() - pending.len()
+        );
         let album_id = api.get_or_create_album(title)?;
 
-        // Upload bytes first, collecting an upload token per file.
-        let mut tokens: Vec<(String, String)> = Vec::new();
-        for p in items {
-            let name = p
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "photo".to_string());
-            match api.upload_bytes(&p.path) {
-                Ok(tok) => {
-                    println!("  uploaded bytes: {name}");
-                    tokens.push((name, tok));
-                }
-                Err(e) => {
-                    eprintln!("  FAILED to upload {name}: {e:#}");
-                    failed += 1;
+        // Upload and register in chunks of 50 (the batchCreate limit). Doing a
+        // chunk end-to-end before the next means an interruption wastes at most
+        // one chunk of byte uploads, and the ledger is saved after each chunk.
+        for chunk in pending.chunks(50) {
+            let mut tokens: Vec<(String, String)> = Vec::new();
+            let mut staged: Vec<&scan::Photo> = Vec::new();
+            for p in chunk {
+                let name = p
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "photo".to_string());
+                match api.upload_bytes(&p.path) {
+                    Ok(tok) => {
+                        println!("  uploaded bytes: {name}");
+                        tokens.push((name, tok));
+                        staged.push(p);
+                    }
+                    Err(e) => {
+                        eprintln!("  FAILED to upload {name}: {e:#}");
+                        failed += 1;
+                    }
                 }
             }
-        }
 
-        // Register the uploaded bytes as media items inside the album, 50 at a time.
-        for chunk in tokens.chunks(50) {
-            match api.batch_create(&album_id, chunk) {
-                Ok(ok) => uploaded += ok,
+            if tokens.is_empty() {
+                continue;
+            }
+
+            match api.batch_create(&album_id, &tokens) {
+                Ok(results) => {
+                    for (p, ok) in staged.iter().zip(&results) {
+                        if *ok {
+                            log.mark_done(&p.path);
+                            uploaded += 1;
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                }
                 Err(e) => {
                     eprintln!("  FAILED to add a batch to the album: {e:#}");
-                    failed += chunk.len();
+                    failed += staged.len();
                 }
             }
+
+            // Persist progress now so an interruption resumes from here.
+            log.save();
         }
     }
 

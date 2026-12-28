@@ -191,6 +191,7 @@ pub fn logout() -> Result<()> {
     if albums.exists() {
         fs::remove_file(&albums)?;
     }
+    let _ = crate::ledger::clear();
     Ok(())
 }
 
