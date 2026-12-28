@@ -88,8 +88,8 @@ impl Api {
     }
 
     /// Register already-uploaded bytes as media items inside an album.
-    /// Returns how many items were created successfully. Max 50 per call.
-    pub fn batch_create(&mut self, album_id: &str, items: &[(String, String)]) -> Result<usize> {
+    /// Returns a per-item success flag, aligned to `items`. Max 50 per call.
+    pub fn batch_create(&mut self, album_id: &str, items: &[(String, String)]) -> Result<Vec<bool>> {
         let new_items: Vec<serde_json::Value> = items
             .iter()
             .map(|(name, token)| {
@@ -121,16 +121,26 @@ impl Api {
         }
 
         let parsed: BatchCreateResponse = resp.json()?;
-        let mut ok = 0usize;
-        for r in parsed.new_media_item_results {
+        // Google returns results in request order; map each back to its item.
+        let mut flags = Vec::with_capacity(items.len());
+        for (i, r) in parsed.new_media_item_results.iter().enumerate() {
             let good = r.status.as_ref().map(|s| s.is_ok()).unwrap_or(false);
-            if good {
-                ok += 1;
-            } else if let Some(s) = &r.status {
-                eprintln!("  item not added: {}", s.message.clone().unwrap_or_default());
+            if !good {
+                let name = items.get(i).map(|(n, _)| n.as_str()).unwrap_or("item");
+                let msg = r
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.message.clone())
+                    .unwrap_or_default();
+                eprintln!("  not added: {name}: {msg}");
             }
+            flags.push(good);
         }
-        Ok(ok)
+        // Be defensive if Google returned fewer results than we sent.
+        while flags.len() < items.len() {
+            flags.push(false);
+        }
+        Ok(flags)
     }
 }
 

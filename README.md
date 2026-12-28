@@ -86,17 +86,33 @@ gphotos-cli upload ~/Pictures --recursive
 # Prefix every album name, e.g. "Holiday 2024-06-15"
 gphotos-cli upload ~/Pictures/holiday --album-prefix Holiday
 
-# See what would happen without uploading
+# See what would happen without uploading (marks files already uploaded)
 gphotos-cli upload ~/Pictures/holiday --dry-run
+
+# Re-upload everything, ignoring the record of what was already uploaded
+gphotos-cli upload ~/Pictures/holiday --no-resume
 
 # Forget the cached token
 gphotos-cli logout
 ```
 
+## Resuming an interrupted upload
+
+Every file that is successfully added to an album is recorded in
+`~/.config/gphotos-cli/uploaded.json`, and that record is saved after each
+batch of 50. If an upload is interrupted, just run the **same command again**:
+files already uploaded are skipped (bytes and all), so it carries on from where
+it stopped. Files are matched by path plus size and modification time, so an
+edited or replaced file is uploaded again.
+
+Use `--no-resume` to disregard that record and send every file again. Delete
+`uploaded.json` (or run `logout`) to forget the history entirely.
+
 Cached data lives in `~/.config/gphotos-cli/`:
 
 - `token.json` — your OAuth access/refresh token (chmod `600`).
 - `albums.json` — remembered album name → id mapping.
+- `uploaded.json` — record of files already uploaded, used to resume.
 
 ## Notes and limitations
 
